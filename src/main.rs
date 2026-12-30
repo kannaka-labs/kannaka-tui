@@ -59,17 +59,45 @@ fn run_capture(
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    run_capture_with(bin, args, None, timeout)
+}
+
+/// `run_capture` with `text` on the command's standard input (`args` then
+/// holds `--stdin`). A command line is readable by every account on the machine
+/// for as long as the program runs; what somebody typed does not go there. A
+/// `kannaka` too old for `--stdin` refuses it, and that is said in plain words.
+fn run_capture_with(
+    bin: &str,
+    args: &[&str],
+    text: Option<&str>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
     let mut child = Command::new(bin)
         .args(args)
         .env("KANNAKA_QUIET", "1")
+        .stdin(if text.is_some() { Stdio::piped() } else { Stdio::inherit() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn failed at '{bin}': {e}"))?;
+    if let (Some(text), Some(mut stdin)) = (text, child.stdin.take()) {
+        // A child that stops before it has read everything is reported by its
+        // exit code, not here.
+        let _ = std::io::Write::write_all(&mut stdin, text.as_bytes());
+    }
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(Some(_status)) => {
+                let out = child.wait_with_output().map_err(|e| e.to_string())?;
+                let err = String::from_utf8_lossy(&out.stderr);
+                if text.is_some()
+                    && (err.contains("unknown flag: --stdin") || err.contains("unexpected argument '--stdin'"))
+                {
+                    return Err("the installed kannaka is too old to take text on standard input (no --stdin); nothing was done. Update kannaka.".into());
+                }
+                return Ok(out);
+            }
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
@@ -1587,7 +1615,7 @@ impl App {
         let (tx, rx) = mpsc::channel::<CmdResult>();
         self.cmd_pending = Some(rx);
         std::thread::spawn(move || {
-            let output = run_capture(&bin, &["remember", &text], Duration::from_secs(60));
+            let output = run_capture_with(&bin, &["remember", "--stdin"], Some(&text), Duration::from_secs(60));
             let result = match output {
                 Ok(out) if out.status.success() => {
                     let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1636,9 +1664,10 @@ impl App {
         self.cmd_pending = Some(rx);
         std::thread::spawn(move || {
             let start = Instant::now();
-            let output = run_capture(
+            let output = run_capture_with(
                 &bin,
-                &["recall", &query, "--top-k", "5"],
+                &["recall", "--stdin", "--top-k", "5"],
+                Some(&query),
                 Duration::from_secs(60),
             );
             let mut messages = Vec::new();
@@ -1798,6 +1827,10 @@ impl App {
     // command. Keeps the TUI the canonical surface without writing a
     // dedicated handler for every subcommand.
     fn execute_passthrough(&mut self, label: &str, args: &[&str], timeout_secs: u64) {
+        self.execute_passthrough_with(label, args, None, timeout_secs);
+    }
+
+    fn execute_passthrough_with(&mut self, label: &str, args: &[&str], text: Option<&str>, timeout_secs: u64) {
         self.push_message(Message {
             role: Role::User,
             content: label.to_string(),
@@ -1825,11 +1858,12 @@ impl App {
         // async like every other op in this file.
         let bin = self.kannaka_bin.clone();
         let owned: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let text = text.map(str::to_string);
         let (tx, rx) = mpsc::channel::<CmdResult>();
         self.passthrough_pending = Some(rx);
         std::thread::spawn(move || {
             let arg_refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let result = run_capture(&bin, &arg_refs, Duration::from_secs(timeout_secs));
+            let result = run_capture_with(&bin, &arg_refs, text.as_deref(), Duration::from_secs(timeout_secs));
             let cmd_result = match result {
                 Ok(out) if out.status.success() => {
                     let body = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -2155,14 +2189,15 @@ impl App {
             let q = q.trim().trim_matches('"');
             // ask runs through Anthropic; budget 10 min like the radio's
             // peace-oration path so transient overload retries fit.
-            self.execute_passthrough(
+            self.execute_passthrough_with(
                 &format!("ask \"{q}\""),
-                &["ask", "--no-tools", "--quiet-tools", q],
+                &["ask", "--no-tools", "--quiet-tools", "--stdin"],
+                Some(q),
                 600,
             );
         } else if let Some(q) = cmd_input.strip_prefix("search ") {
             let q = q.trim().trim_matches('"');
-            self.execute_passthrough(&format!("search \"{q}\""), &["search", q], 30);
+            self.execute_passthrough_with(&format!("search \"{q}\""), &["search", "--stdin"], Some(q), 30);
         } else if let Some(id) = cmd_input.strip_prefix("boost ") {
             let id = id.trim();
             self.execute_passthrough(&format!("boost {id}"), &["boost", id], 30);
@@ -2194,7 +2229,7 @@ impl App {
             self.execute_passthrough(&format!("relate \"{q}\""), &["relate", q], 60);
         } else if let Some(q) = cmd_input.strip_prefix("neighbors ") {
             let q = q.trim().trim_matches('"');
-            self.execute_passthrough(&format!("neighbors \"{q}\""), &["neighbors", q], 60);
+            self.execute_passthrough_with(&format!("neighbors \"{q}\""), &["--stdin", "neighbors"], Some(q), 60);
         } else if cmd_input == "clusters" || cmd_input.starts_with("clusters ") {
             let parts: Vec<&str> = cmd_input.split_whitespace().collect();
             self.execute_passthrough(cmd_input, &parts, 60);
@@ -2503,16 +2538,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
         self.chat_pending = Some(rx);
         std::thread::spawn(move || {
-            let output = Command::new(&bin)
-                .args([
-                    "ask",
-                    "--session",
-                    "kannaka-tui",
-                    "--quiet-tools",
-                    &user_msg,
-                ])
-                .env("KANNAKA_QUIET", "1")
-                .output();
+            let output = run_capture_with(
+                &bin,
+                &["ask", "--session", "kannaka-tui", "--quiet-tools", "--stdin"],
+                Some(&user_msg),
+                Duration::from_secs(600),
+            );
             let result = match output {
                 Ok(out) if out.status.success() => {
                     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -2525,7 +2556,7 @@ impl App {
                         stderr.trim()
                     ))
                 }
-                Err(e) => Err(format!("spawn failed: {e}")),
+                Err(e) => Err(e),
             };
             let _ = tx.send(result);
         });
@@ -4944,6 +4975,24 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in kannaka prints its own command line and what it was given.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn text_goes_in_on_standard_input_and_not_on_the_command_line() {
+        let args = ["-c", "tr '\\0' ' ' < /proc/$$/cmdline; env; echo GIVEN; cat", "--stdin"];
+        let out = run_capture_with("sh", &args, Some("plumkettle quay"), Duration::from_secs(20)).unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let (started, given) = out.split_once("GIVEN\n").filter(|(s, _)| s.contains("--stdin")).unwrap_or_else(|| panic!("{out}"));
+        // The script itself holds the word GIVEN: what follows its last use is the input.
+        assert!(!started.contains("plumkettle"), "{started}");
+        assert!(given.ends_with("plumkettle quay") && given.matches("plumkettle").count() == 1, "{given}");
+        for said in ["recall: unknown flag: --stdin", "error: unexpected argument '--stdin' found"] {
+            let old = ["-c", "echo \"$0\" >&2; exit 2", said];
+            let e = run_capture_with("sh", &old, Some("plumkettle quay"), Duration::from_secs(20)).unwrap_err();
+            assert!(e.contains("too old") && !e.contains("plumkettle"), "{e}");
+        }
+    }
 
     #[test]
     fn parse_up_app_with_padded_url() {
